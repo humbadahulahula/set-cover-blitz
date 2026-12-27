@@ -1,16 +1,29 @@
-"""Exact minimum set cover solver.
+"""Minimum set cover, solved exactly, fast.
 
-Reads T instances from stdin. Each instance gives a universe size U and
-M subsets; the answer printed per instance is the smallest number of
-subsets covering every element, or -1 when some element is uncoverable.
+Stdin format: an integer T, then T instances.  An instance is
+"U M" (universe of U elements numbered 0..U-1, M subsets) followed
+by M subsets, each written as "k" and then k element numbers.
+For every instance one line is printed: the size of a smallest
+collection of subsets covering the whole universe, or -1 if the
+subsets between them miss some element.
 
-Method: bitmask branch and bound. Duplicate and dominated subsets are
-dropped, elements covered by a single subset force that subset, a greedy
-cover gives the first upper bound, and the search branches on the
-uncovered element with the fewest covering subsets. Two lower bounds
-prune the search: a counting bound (uncovered elements over the largest
-new coverage) and a packing bound (elements no two of which one subset
-can cover together each need their own subset).
+Strategy
+--------
+Every subset becomes a bitmask in a Python int.
+
+* Reduction: empty/duplicate subsets vanish, and a subset contained
+  in another subset is never needed, so only maximal masks survive.
+* Forcing: an uncovered element that lies in just one surviving
+  subset forces that subset into every cover; take it and repeat.
+* Search: branch and bound over the remaining elements (renumbered
+  densely).  A greedy pass supplies the first upper bound.  The
+  search always branches on the uncovered element with the fewest
+  covering subsets and tries those subsets widest-new-coverage
+  first.  Pruning uses two lower bounds that never overestimate:
+  a packing bound (elements that pairwise cannot share a subset
+  each demand a distinct subset) and a counting bound (uncovered
+  elements over the most new elements one subset can add).
+  Exhausting the pruned tree proves the best cover found optimal.
 """
 
 import sys
@@ -18,176 +31,160 @@ import sys
 sys.setrecursionlimit(10000)
 
 
-def solve_one(universe, subsets):
+def maximal_only(masks):
+    """Drop duplicates and any mask that is a subset of another mask."""
+    ordered = sorted(set(masks), key=int.bit_count, reverse=True)
+    kept = []
+    for mask in ordered:
+        if not any(mask & ~other == 0 for other in kept):
+            kept.append(mask)
+    return kept
+
+
+def minimum_cover(universe, subsets):
+    """Size of a smallest cover of range(universe), or -1 if impossible."""
     full = (1 << universe) - 1
-    # Drop empty and duplicate subsets; impossible if union is not full.
-    masks = list({m for m in subsets if m})
-    union = 0
-    for m in masks:
-        union |= m
-    if union != full:
+    masks = [mask & full for mask in subsets if mask & full]
+
+    covered_by_all = 0
+    for mask in masks:
+        covered_by_all |= mask
+    if covered_by_all != full:
         return -1
-    # Drop dominated subsets: m is useless if another subset covers a
-    # superset of m (keeping one copy of each maximal mask).
-    masks.sort(key=int.bit_count, reverse=True)
-    kept = []
-    for m in masks:
-        for k in kept:
-            if m & ~k == 0:
-                break
-        else:
-            kept.append(m)
-    masks = kept
 
-    forced = 0
+    masks = maximal_only(masks)
+
+    # Take every forced subset: the sole cover of some element.
+    taken = 0
     covered = 0
-    # Repeatedly force subsets that are the only cover of some element.
-    while True:
-        counts = [0] * universe
-        last = [-1] * universe
-        for i, m in enumerate(masks):
-            rest = m & ~covered
-            while rest:
-                bit = rest & -rest
-                e = bit.bit_length() - 1
-                counts[e] += 1
-                last[e] = i
-                rest ^= bit
-        pick = -1
-        for e in range(universe):
-            if not (covered >> e) & 1 and counts[e] == 1:
-                pick = last[e]
+    while covered != full:
+        cover_count = [0] * universe
+        sole_cover = [-1] * universe
+        for index, mask in enumerate(masks):
+            todo = mask & ~covered
+            while todo:
+                lowest = todo & -todo
+                element = lowest.bit_length() - 1
+                cover_count[element] += 1
+                sole_cover[element] = index
+                todo ^= lowest
+        forced_index = -1
+        for element in range(universe):
+            if not (covered >> element) & 1 and cover_count[element] == 1:
+                forced_index = sole_cover[element]
                 break
-        if pick < 0:
+        if forced_index < 0:
             break
-        forced += 1
-        covered |= masks[pick]
-        masks.pop(pick)
-        if covered == full:
-            return forced
+        taken += 1
+        covered |= masks.pop(forced_index)
     if covered == full:
-        return forced
+        return taken
 
-    # Restrict to still-uncovered elements, remapped to dense indices.
-    remaining = [e for e in range(universe) if not (covered >> e) & 1]
-    n = len(remaining)
-    remap = {e: i for i, e in enumerate(remaining)}
-    dense = []
-    for m in masks:
-        d = 0
-        rest = m & ~covered
-        while rest:
-            bit = rest & -rest
-            d |= 1 << remap[bit.bit_length() - 1]
-            rest ^= bit
-        if d:
-            dense.append(d)
-    dense = list(set(dense))
-    dense.sort(key=int.bit_count, reverse=True)
-    kept = []
-    for m in dense:
-        for k in kept:
-            if m & ~k == 0:
-                break
-        else:
-            kept.append(m)
-    masks = kept
+    # Renumber the uncovered elements 0..n-1 and shrink the masks.
+    left = [e for e in range(universe) if not (covered >> e) & 1]
+    renumber = {element: i for i, element in enumerate(left)}
+    shrunk_masks = []
+    for mask in masks:
+        shrunk = 0
+        todo = mask & ~covered
+        while todo:
+            lowest = todo & -todo
+            shrunk |= 1 << renumber[lowest.bit_length() - 1]
+            todo ^= lowest
+        if shrunk:
+            shrunk_masks.append(shrunk)
+    masks = maximal_only(shrunk_masks)
+    n = len(left)
     full = (1 << n) - 1
 
-    # coverers[e]: indices of subsets containing e.
-    # together[e]: elements sharing some subset with e (packing bound).
-    coverers = [[] for _ in range(n)]
-    together = [0] * n
-    for i, m in enumerate(masks):
-        rest = m
-        while rest:
-            bit = rest & -rest
-            e = bit.bit_length() - 1
-            coverers[e].append(i)
-            together[e] |= m
-            rest ^= bit
+    # For each element: which subsets contain it, and which elements
+    # can share a subset with it (for the packing bound).
+    containing = [[] for _ in range(n)]
+    can_share = [0] * n
+    for index, mask in enumerate(masks):
+        todo = mask
+        while todo:
+            lowest = todo & -todo
+            element = lowest.bit_length() - 1
+            containing[element].append(index)
+            can_share[element] |= mask
+            todo ^= lowest
 
-    # Greedy upper bound.
+    # Greedy cover = first upper bound.
     best = 0
     uncovered = full
     while uncovered:
-        pick = max(masks, key=lambda m: (m & uncovered).bit_count())
-        uncovered &= ~pick
+        widest = max(masks, key=lambda m: (m & uncovered).bit_count())
+        uncovered &= ~widest
         best += 1
 
-    # Branch and bound. The packing bound is the stronger prune on most
-    # instances; the counting bound is nearly free, so apply both.
     def search(uncovered, chosen):
         nonlocal best
-        if not uncovered:
-            if chosen < best:
-                best = chosen
+        if uncovered == 0:
+            best = min(best, chosen)
             return
         if chosen + 1 >= best:
             return
-        # Packing bound: greedily collect uncovered elements pairwise
-        # impossible to cover with one subset.
+
+        # Packing bound.
         pool = uncovered
         packing = 0
         while pool:
-            bit = pool & -pool
+            lowest = pool & -pool
             packing += 1
             if chosen + packing >= best:
                 return
-            pool &= ~together[bit.bit_length() - 1]
+            pool &= ~can_share[lowest.bit_length() - 1]
+
         # Counting bound.
-        widest = 0
-        for m in masks:
-            c = (m & uncovered).bit_count()
-            if c > widest:
-                widest = c
-        need = -(-uncovered.bit_count() // widest)
-        if chosen + need >= best:
+        widest_new = max((m & uncovered).bit_count() for m in masks)
+        still_needed = -(-uncovered.bit_count() // widest_new)
+        if chosen + still_needed >= best:
             return
-        # Branch on the uncovered element with fewest covering subsets.
-        branch = None
-        rest = uncovered
-        while rest:
-            bit = rest & -rest
-            e = bit.bit_length() - 1
-            options = coverers[e]
-            if branch is None or len(options) < len(branch):
-                branch = options
-                if len(options) == 2:
+
+        # Branch on the hardest uncovered element.
+        options = None
+        todo = uncovered
+        while todo:
+            lowest = todo & -todo
+            candidates = containing[lowest.bit_length() - 1]
+            if options is None or len(candidates) < len(options):
+                options = candidates
+                if len(candidates) == 2:
                     break
-            rest ^= bit
-        # Try the subsets covering the most new elements first so good
-        # solutions (and tighter bounds) arrive early.
-        ordered = sorted(
-            branch, key=lambda i: (masks[i] & uncovered).bit_count(), reverse=True
-        )
-        for i in ordered:
-            search(uncovered & ~masks[i], chosen + 1)
+            todo ^= lowest
+
+        for index in sorted(
+            options,
+            key=lambda i: (masks[i] & uncovered).bit_count(),
+            reverse=True,
+        ):
+            search(uncovered & ~masks[index], chosen + 1)
 
     search(full, 0)
-    return forced + best
+    return taken + best
 
 
 def main():
-    data = list(map(int, sys.stdin.buffer.read().split()))
-    if not data:
+    numbers = list(map(int, sys.stdin.buffer.read().split()))
+    if not numbers:
         return
-    pos = 1
-    out = []
-    for _ in range(data[0]):
-        universe, count = data[pos], data[pos + 1]
-        pos += 2
+    cursor = 1
+    lines = []
+    for _ in range(numbers[0]):
+        universe, subset_count = numbers[cursor], numbers[cursor + 1]
+        cursor += 2
         subsets = []
-        for _ in range(count):
-            k = data[pos]
-            pos += 1
+        for _ in range(subset_count):
+            size = numbers[cursor]
+            cursor += 1
             mask = 0
-            for e in data[pos:pos + k]:
-                mask |= 1 << e
-            pos += k
+            for element in numbers[cursor:cursor + size]:
+                mask |= 1 << element
+            cursor += size
             subsets.append(mask)
-        out.append(str(solve_one(universe, subsets)))
-    sys.stdout.write("\n".join(out) + "\n")
+        lines.append(str(minimum_cover(universe, subsets)))
+    sys.stdout.write("\n".join(lines) + "\n")
 
 
 if __name__ == "__main__":
