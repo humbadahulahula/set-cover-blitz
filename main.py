@@ -43,6 +43,8 @@ def maximal_only(masks):
 
 def minimum_cover(universe, subsets):
     """Size of a smallest cover of range(universe), or -1 if impossible."""
+    if universe <= 0:
+        return 0  # nothing to cover
     full = (1 << universe) - 1
     masks = [mask & full for mask in subsets if mask & full]
 
